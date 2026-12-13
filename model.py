@@ -5,6 +5,12 @@ import time
 import os
 import math
 
+from datasets import load_dataset
+from tokenizers import Tokenizer, models, trainers, pre_tokenizers, decoders
+
+
+# --- Device Configuration ---
+
 device = "cuda" if torch.cuda.is_available() else "cpu"
 
 # macbook: "mps"
@@ -14,37 +20,76 @@ if device == "cuda":
     print(f"GPU: {torch.cuda.get_device_name(0)}")
 
 
-# Tokenization: Using characters as tokens
-DATA_URL = "https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt"
+# --- Dataset: WikiText-2 ---
 
-if not os.path.exists("shakespeare.txt"):
-    import urllib.request
-    urllib.request.urlretrieve(DATA_URL, "shakespeare.txt")
+dataset = load_dataset(
+    "Salesforce/wikitext",
+    "wikitext-2-raw-v1"
+)
 
-with open("shakespeare.txt", "r") as f:
-    text = f.read()
+train_text = "\n".join(dataset["train"]["text"])
+val_text = "\n".join(dataset["validation"]["text"])
+test_text = "\n".join(dataset["test"]["text"])
 
-char = sorted(set(text))
-vocab_size = len(char)
 
-char_to_index = {c: i for i, c in enumerate(char)}
-index_to_char = {i: c for i, c in enumerate(char)}
+# --- BPE Tokenization ---
 
+tokenizer = Tokenizer(
+    models.BPE(unk_token="[UNK]")
+)
+
+tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(
+    add_prefix_space=False
+)
+
+tokenizer.decoder = decoders.ByteLevel()
+
+
+# --- Train BPE Tokenizer ---
+
+trainer = trainers.BpeTrainer(
+    vocab_size=2000,
+    min_frequency=2,
+    special_tokens=["[UNK]"],
+    initial_alphabet=pre_tokenizers.ByteLevel.alphabet()
+)
+
+tokenizer.train_from_iterator(
+    [train_text],
+    trainer=trainer
+)
+
+vocab_size = tokenizer.get_vocab_size()
+
+tokenizer.save("wikitext_bpe.json")
+
+
+# --- Encoding and Decoding ---
 
 def encode(s):
-    return [char_to_index[c] for c in s]
+    return tokenizer.encode(s).ids
 
 
 def decode(ids):
-    return "".join([index_to_char[i] for i in ids])
+    return tokenizer.decode(ids)
 
 
-data = torch.tensor(encode(text), dtype=torch.long)
+# --- Convert Text into Token IDs ---
 
-n = int(0.85 * len(data))
-train_data = data[:n]
-val_data = data[n:]
+train_data = torch.tensor(
+    encode(train_text),
+    dtype=torch.long
+)
 
+val_data = torch.tensor(
+    encode(val_text),
+    dtype=torch.long
+)
+
+test_data = torch.tensor(
+    encode(test_text),
+    dtype=torch.long
+)
 
 def get_batch(split, batch_size, context_length):
     d = train_data if split == "train" else val_data
@@ -279,7 +324,7 @@ class MiniLLM(nn.Module):
     A small but modern language model.
 
     Architecture: modern transformer with all 4 upgrades.
-    Training objective: next character prediction.
+    Training objective: next token prediction.
     """
     def __init__(self, vocab_size, d_model, n_layers, n_heads, n_kv_heads, ffn_hidden_dim, max_seq_len):
         super().__init__()
@@ -344,12 +389,12 @@ class MiniLLM(nn.Module):
 
 config = {
     "vocab_size":     vocab_size,
-    "d_model":        128,
-    "n_layers":       2,
-    "n_heads":        4,
+    "d_model":        256,
+    "n_layers":       4,
+    "n_heads":        8,
     "n_kv_heads":     2,
-    "ffn_hidden_dim": 256,
-    "max_seq_len":    64,
+    "ffn_hidden_dim": 680,
+    "max_seq_len":    256,
 }
 
 model = MiniLLM(**config).to(device)
@@ -375,13 +420,13 @@ trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
 # print(f"{'=' * 50}")
 
 # --- Training Hyperparameters ---
-BATCH_SIZE = 8
+BATCH_SIZE = 16
 CONTEXT_LEN = config["max_seq_len"]
 LEARNING_RATE = 3e-4
-MAX_STEPS = 5000
-EVAL_INTERVAL = 500
-EVAL_STEPS = 10
-LOG_INTERVAL = 100
+MAX_STEPS = 20000
+EVAL_INTERVAL = 2000
+EVAL_STEPS = 20
+LOG_INTERVAL = 400
 
 optimizer = torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE)
 
@@ -450,7 +495,10 @@ print(f"Final val loss:   {val_losses[-1]:.4f}")
 def generate(model, prompt, max_new_tokens, temperature=1.0):
     model.eval()
 
-    # Convert prompt into token IDs
+    if temperature <= 0:
+        raise ValueError("Temperature must be greater than 0")
+
+    # Convert prompt into BPE token IDs
     idx = torch.tensor(
         [encode(prompt)],
         dtype=torch.long,
@@ -465,7 +513,7 @@ def generate(model, prompt, max_new_tokens, temperature=1.0):
         # Get predictions
         logits, loss = model(idx_cond)
 
-        # Get predictions for the last character
+        # Get predictions for the last token
         logits = logits[:, -1, :]
 
         # Apply temperature
@@ -474,19 +522,18 @@ def generate(model, prompt, max_new_tokens, temperature=1.0):
         # Convert scores into probabilities
         probs = F.softmax(logits, dim=-1)
 
-        # Sample the next character
+        # Sample the next token
         next_token = torch.multinomial(probs, num_samples=1)
 
-        # Append predicted character
+        # Append predicted token
         idx = torch.cat((idx, next_token), dim=1)
 
-    # Convert token IDs back into text
+    # Convert BPE token IDs back into text
     return decode(idx[0].tolist())
-
 
 # --- Generate at different temperatures ---
 
-prompt = "ROMEO:"
+prompt = "The history of"
 
 print("=" * 60)
 print(f"  PROMPT: {prompt!r}")
